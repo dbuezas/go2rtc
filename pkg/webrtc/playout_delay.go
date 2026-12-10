@@ -1,6 +1,8 @@
 package webrtc
 
 import (
+	"time"
+
 	"github.com/pion/interceptor"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
@@ -11,25 +13,47 @@ import (
 // https://webrtc.googlesource.com/src/+/main/docs/native-code/rtp-hdrext/playout-delay/README.md
 const PlayoutDelayURI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
 
-// playoutDelay is the value go2rtc asks for: render every frame as soon as it
-// is decoded. Without it Chrome grows its video jitter buffer after a few
-// large keyframes (about 500 ms for a 720p camera on Wi-Fi) and never shrinks
-// it again. With it a late frame shows as a short stutter instead.
-var playoutDelay = rtp.PlayoutDelayExtension{MinDelay: 0, MaxDelay: 0}
+// MaxPlayoutDelay, when not nil, is the longest time the receiver may buffer
+// video before rendering it. It must be set before NewServerAPI. Nil (the
+// default) leaves the receiver's own jitter buffer alone.
+//
+// Chrome grows its video jitter buffer after a few large keyframes and does
+// not shrink it again (about 500 ms for a 720p camera on Wi-Fi). Zero renders
+// every frame as soon as it is decoded: a late frame then shows as a short
+// stutter instead. Firefox and Safari ignore the extension.
+var MaxPlayoutDelay *time.Duration
+
+// playoutDelayStep is the unit of the extension's values.
+const playoutDelayStep = 10 * time.Millisecond
 
 func configurePlayoutDelay(m *webrtc.MediaEngine, i *interceptor.Registry) error {
-	ext := webrtc.RTPHeaderExtensionCapability{URI: PlayoutDelayURI}
-	if err := m.RegisterHeaderExtension(ext, webrtc.RTPCodecTypeVideo); err != nil {
+	if MaxPlayoutDelay == nil {
+		return nil
+	}
+
+	// Marshal checks the range.
+	payload, err := rtp.PlayoutDelayExtension{
+		MinDelay: 0,
+		MaxDelay: uint16(*MaxPlayoutDelay / playoutDelayStep),
+	}.Marshal()
+	if err != nil {
 		return err
 	}
-	i.Add(&playoutDelayFactory{})
+
+	ext := webrtc.RTPHeaderExtensionCapability{URI: PlayoutDelayURI}
+	if err = m.RegisterHeaderExtension(ext, webrtc.RTPCodecTypeVideo); err != nil {
+		return err
+	}
+	i.Add(&playoutDelayFactory{payload: payload})
 	return nil
 }
 
-type playoutDelayFactory struct{}
+type playoutDelayFactory struct {
+	payload []byte
+}
 
 func (f *playoutDelayFactory) NewInterceptor(string) (interceptor.Interceptor, error) {
-	return &playoutDelayInterceptor{}, nil
+	return &playoutDelayInterceptor{payload: f.payload}, nil
 }
 
 // playoutDelayInterceptor adds the playout delay extension to every packet of
@@ -37,6 +61,7 @@ func (f *playoutDelayFactory) NewInterceptor(string) (interceptor.Interceptor, e
 // negotiate it, because the extension is registered for video only.
 type playoutDelayInterceptor struct {
 	interceptor.NoOp
+	payload []byte
 }
 
 func (p *playoutDelayInterceptor) BindLocalStream(info *interceptor.StreamInfo, writer interceptor.RTPWriter) interceptor.RTPWriter {
@@ -50,17 +75,12 @@ func (p *playoutDelayInterceptor) BindLocalStream(info *interceptor.StreamInfo, 
 		return writer
 	}
 
-	payload, err := playoutDelay.Marshal()
-	if err != nil {
-		return writer
-	}
-
 	return interceptor.RTPWriterFunc(func(header *rtp.Header, b []byte, attr interceptor.Attributes) (int, error) {
 		// The header may share its Extensions array with other consumers of
 		// the same packet: copy it before adding to it.
 		h := *header
 		h.Extensions = append([]rtp.Extension(nil), header.Extensions...)
-		if err := h.SetExtension(id, payload); err != nil {
+		if err := h.SetExtension(id, p.payload); err != nil {
 			return writer.Write(header, b, attr)
 		}
 		return writer.Write(&h, b, attr)

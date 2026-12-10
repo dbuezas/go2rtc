@@ -8,12 +8,16 @@ import (
 	pion "github.com/pion/webrtc/v4"
 )
 
-// playoutDelayPeers connects a go2rtc server connection to a plain pion
-// receiver. negotiate says whether the receiver offers the playout delay
-// extension, as Chrome does. It returns the server track and a channel of the
-// packets the receiver gets.
-func playoutDelayPeers(t *testing.T, negotiate bool) (*Track, uint8, <-chan *rtp.Packet, map[string]int) {
+// playoutDelayPeers connects a go2rtc server connection, with MaxPlayoutDelay
+// set to maxDelay, to a plain pion receiver. negotiate says whether the
+// receiver offers the playout delay extension, as Chrome does. It returns the
+// server track, its payload type, a channel of the packets the receiver gets
+// and the header extension ids the server negotiated.
+func playoutDelayPeers(t *testing.T, maxDelay *time.Duration, negotiate bool) (*Track, uint8, <-chan *rtp.Packet, map[string]int) {
 	t.Helper()
+
+	MaxPlayoutDelay = maxDelay
+	t.Cleanup(func() { MaxPlayoutDelay = nil })
 
 	api, err := NewServerAPI("", "", &Filters{Loopback: true, Networks: []string{"udp4"}})
 	if err != nil {
@@ -135,39 +139,71 @@ func firstPacket(t *testing.T, track *Track, pt uint8, packets <-chan *rtp.Packe
 	return nil
 }
 
-func TestPlayoutDelayIsSentWhenNegotiated(t *testing.T) {
-	track, pt, packets, ids := playoutDelayPeers(t, true)
+func durationPtr(d time.Duration) *time.Duration { return &d }
 
-	id, ok := ids[PlayoutDelayURI]
-	if !ok {
-		t.Fatalf("extension not negotiated: %v", ids)
-	}
+func TestPlayoutDelayIsSentWhenEnabledAndNegotiated(t *testing.T) {
+	for _, tc := range []struct {
+		max  time.Duration
+		want rtp.PlayoutDelayExtension
+	}{
+		{0, rtp.PlayoutDelayExtension{MinDelay: 0, MaxDelay: 0}},
+		{100 * time.Millisecond, rtp.PlayoutDelayExtension{MinDelay: 0, MaxDelay: 10}},
+	} {
+		t.Run(tc.max.String(), func(t *testing.T) {
+			track, pt, packets, ids := playoutDelayPeers(t, durationPtr(tc.max), true)
 
-	packet := firstPacket(t, track, pt, packets)
-	payload := packet.GetExtension(uint8(id))
-	if payload == nil {
-		t.Fatalf("packet has no playout delay extension: %v", packet.Header)
-	}
-	var got rtp.PlayoutDelayExtension
-	if err := got.Unmarshal(payload); err != nil {
-		t.Fatal(err)
-	}
-	if got != playoutDelay {
-		t.Fatalf("playout delay = %+v, want %+v", got, playoutDelay)
+			id, ok := ids[PlayoutDelayURI]
+			if !ok {
+				t.Fatalf("extension not negotiated: %v", ids)
+			}
+
+			packet := firstPacket(t, track, pt, packets)
+			payload := packet.GetExtension(uint8(id))
+			if payload == nil {
+				t.Fatalf("packet has no playout delay extension: %v", packet.Header)
+			}
+			var got rtp.PlayoutDelayExtension
+			if err := got.Unmarshal(payload); err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("playout delay = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 
-func TestPlayoutDelayIsNotSentWhenNotNegotiated(t *testing.T) {
-	track, pt, packets, ids := playoutDelayPeers(t, false)
+func TestPlayoutDelayIsNotSent(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		max       *time.Duration
+		negotiate bool
+	}{
+		{"disabled", nil, true},
+		{"not offered by the receiver", durationPtr(0), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			track, pt, packets, ids := playoutDelayPeers(t, tc.max, tc.negotiate)
 
-	if _, ok := ids[PlayoutDelayURI]; ok {
-		t.Fatalf("extension negotiated without the remote offering it: %v", ids)
+			if _, ok := ids[PlayoutDelayURI]; ok {
+				t.Fatalf("extension negotiated: %v", ids)
+			}
+
+			packet := firstPacket(t, track, pt, packets)
+			for _, id := range packet.GetExtensionIDs() {
+				if payload := packet.GetExtension(id); len(payload) == 3 {
+					t.Fatalf("unexpected 3-byte extension %d: %v", id, payload)
+				}
+			}
+		})
 	}
+}
 
-	packet := firstPacket(t, track, pt, packets)
-	for _, id := range packet.GetExtensionIDs() {
-		if payload := packet.GetExtension(id); len(payload) == 3 {
-			t.Fatalf("unexpected 3-byte extension %d: %v", id, payload)
-		}
+func TestPlayoutDelayOutOfRange(t *testing.T) {
+	MaxPlayoutDelay = durationPtr(time.Minute)
+	t.Cleanup(func() { MaxPlayoutDelay = nil })
+
+	if _, err := NewServerAPI("", "", nil); err == nil {
+		t.Fatal("NewServerAPI accepted a playout delay above 40.95 s")
 	}
 }
